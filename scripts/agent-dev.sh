@@ -72,7 +72,7 @@ ACP_URL="http://127.0.0.1:3284/acp"
 # block with a blank url that the client would refuse to dial. Setting
 # A2A_GOOSE_HUB_ENABLED=false is how a devcontainer opts out of the fleet. The
 # default host `nas` is the same one LITELLM_BASE_URL already resolves against.
-HUB_URL="${A2A_GOOSE_HUB_URL:-ws://nas:3008/agent/ws}"
+HUB_URL="${A2A_GOOSE_HUB_URL:-ws://ryzen:3008/agent/ws}"
 HUB_ENABLED="${A2A_GOOSE_HUB_ENABLED:-true}"
 LITELLM_BASE_URL="http://nas:4000"
 
@@ -247,6 +247,18 @@ read_provider_secret() {
 # `set -a`. It is never carried on a command line and never placed in
 # `containerEnv`. A failed fetch keeps whatever is already there - it must not
 # overwrite a working file with emptiness.
+# The hub address is fleet configuration, not per-repo: a plain
+# A2A_GOOSE_HUB_URL in the environment wins; otherwise take the shared
+# ROOST_HUB_URL secret (roost runs on ryzen:3008; the old nas:3008 default has
+# nothing listening, so every agent's tunnel was refused). Empty secret leaves
+# the default above.
+if [ -z "${A2A_GOOSE_HUB_URL:-}" ]; then
+  ROOST_URL="$(read_secret ROOST_HUB_URL)"
+  if [ -n "${ROOST_URL}" ]; then
+    HUB_URL="${ROOST_URL}"
+  fi
+fi
+
 write_env_file() {
   mkdir -p "${CONFIG_DIR}" || return 1
   # Only fetched SECRETS count towards "did Doppler answer?". GOOSE_DISABLE_KEYRING
