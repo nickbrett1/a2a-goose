@@ -44,7 +44,7 @@ steps:
   - label: ":hammer: Build (rust, x86_64-unknown-linux-musl)"
     key: build_x86_64_unknown_linux_musl
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       RELEASE_TARGET: x86_64-unknown-linux-musl
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
@@ -55,10 +55,10 @@ steps:
     plugins:
       - docker#v5.13.0:
           image: "rust:1-slim"
-          # The fleet is Apple silicon. Without this, docker resolves a
-          # multi-arch tag to linux/amd64 and runs the whole step emulated (with
-          # a warning, and native modules built for the wrong architecture).
-          platform: linux/arm64
+          # The fleet is x86_64. Pinned so a multi-arch tag cannot resolve to
+          # the agent's own architecture and run the step emulated (with a
+          # warning, and native modules built for the wrong architecture).
+          platform: linux/amd64
           workdir: /workdir
           environment:
             - RELEASE_TARGET
@@ -85,7 +85,7 @@ steps:
   - label: ":hammer: Build (rust, aarch64-unknown-linux-musl)"
     key: build_aarch64_unknown_linux_musl
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       RELEASE_TARGET: aarch64-unknown-linux-musl
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
@@ -96,10 +96,10 @@ steps:
     plugins:
       - docker#v5.13.0:
           image: "rust:1-slim"
-          # The fleet is Apple silicon. Without this, docker resolves a
-          # multi-arch tag to linux/amd64 and runs the whole step emulated (with
-          # a warning, and native modules built for the wrong architecture).
-          platform: linux/arm64
+          # The fleet is x86_64. Pinned so a multi-arch tag cannot resolve to
+          # the agent's own architecture and run the step emulated (with a
+          # warning, and native modules built for the wrong architecture).
+          platform: linux/amd64
           workdir: /workdir
           environment:
             - RELEASE_TARGET
@@ -131,14 +131,14 @@ steps:
       - build_aarch64_unknown_linux_musl
     if: build.branch == "main"
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     plugins:
       - docker#v5.13.0:
           image: "rust:1-slim"
-          # The fleet is Apple silicon. Without this, docker resolves a
-          # multi-arch tag to linux/amd64 and runs the whole step emulated (with
-          # a warning, and native modules built for the wrong architecture).
-          platform: linux/arm64
+          # The fleet is x86_64. Pinned so a multi-arch tag cannot resolve to
+          # the agent's own architecture and run the step emulated (with a
+          # warning, and native modules built for the wrong architecture).
+          platform: linux/amd64
           workdir: /workdir
           environment:
             - DOPPLER_TOKEN
@@ -248,7 +248,7 @@ steps:
   - label: ":python: Test (a2a-mcp tools)"
     key: test_a2a_mcp
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     # Hand-added, not generated - like the fmt/clippy lines on the rust build step
     # above. This is the Python MCP server in integrations/a2a-mcp/, a separate
     # artefact from the Rust agent: the Rust steps neither cover it nor build
@@ -256,10 +256,10 @@ steps:
     plugins:
       - docker#v5.13.0:
           image: "python:3.12-slim"
-          # The fleet is Apple silicon. Without this, docker resolves a
-          # multi-arch tag to linux/amd64 and runs the whole step emulated (with
-          # a warning, and native modules built for the wrong architecture).
-          platform: linux/arm64
+          # The fleet is x86_64. Pinned so a multi-arch tag cannot resolve to
+          # the agent's own architecture and run the step emulated (with a
+          # warning, and native modules built for the wrong architecture).
+          platform: linux/amd64
           workdir: /workdir
     commands:
       - python -m pip install --no-cache-dir -r integrations/a2a-mcp/requirements.txt
@@ -271,7 +271,7 @@ steps:
       - test_a2a_mcp
     if: build.branch == "main"
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       IMAGE: ghcr.io/nickbrett1/a2a-mcp
       CACHE_REF: ghcr.io/nickbrett1/a2a-mcp:buildcache
@@ -295,7 +295,7 @@ steps:
         fi
         echo "$$GHCR_TOKEN" | docker login ghcr.io -u "$$GHCR_USERNAME" --password-stdin
       - docker buildx create --use --bootstrap || true
-      # linux/amd64: the NAS is x86_64, the agents are Apple silicon. The
+      # linux/amd64: the NAS and the build agents are both x86_64. The
       # context is integrations/a2a-mcp - its Dockerfile is the one that ships.
       - >
         docker buildx build --platform linux/amd64
