@@ -11,7 +11,8 @@ steps:
   - label: ":hammer: Build (rust, aarch64-apple-darwin)"
     key: build_aarch64_apple_darwin
     agents:
-      queue: mac-studio-linux
+      queue: linux-ci
+      os: macos
     env:
       RELEASE_TARGET: aarch64-apple-darwin
     # Uploaded so the release step can attach what this build produced and
@@ -44,7 +45,7 @@ steps:
   - label: ":hammer: Build (rust, x86_64-unknown-linux-musl)"
     key: build_x86_64_unknown_linux_musl
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     env:
       RELEASE_TARGET: x86_64-unknown-linux-musl
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
@@ -85,7 +86,7 @@ steps:
   - label: ":hammer: Build (rust, aarch64-unknown-linux-musl)"
     key: build_aarch64_unknown_linux_musl
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     env:
       RELEASE_TARGET: aarch64-unknown-linux-musl
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
@@ -131,7 +132,7 @@ steps:
       - build_aarch64_unknown_linux_musl
     if: build.branch == "main"
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     plugins:
       - docker#v5.13.0:
           image: "rust:1-slim"
@@ -248,7 +249,7 @@ steps:
   - label: ":python: Test (a2a-mcp tools)"
     key: test_a2a_mcp
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     # Hand-added, not generated - like the fmt/clippy lines on the rust build step
     # above. This is the Python MCP server in integrations/a2a-mcp/, a separate
     # artefact from the Rust agent: the Rust steps neither cover it nor build
@@ -271,7 +272,7 @@ steps:
       - test_a2a_mcp
     if: build.branch == "main"
     agents:
-      queue: ryzen-linux
+      queue: linux-ci
     env:
       IMAGE: ghcr.io/nickbrett1/a2a-mcp
       CACHE_REF: ghcr.io/nickbrett1/a2a-mcp:buildcache
