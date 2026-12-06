@@ -151,6 +151,16 @@ steps:
             # this line every release advertised an empty commit and nothing
             # tied an artifact back to the tree it came from.
             - BUILDKITE_COMMIT
+            # The container runs as root over a bind mount owned by the host
+            # user. Docker on macOS rewrites that ownership; a native Linux
+            # agent keeps the host uid, so git refuses the checkout with
+            # "fatal: detected dubious ownership in repository at '/workdir'"
+            # and the release dies at its first git command.
+            - GIT_CONFIG_COUNT=2
+            - GIT_CONFIG_KEY_0=safe.directory
+            - GIT_CONFIG_VALUE_0=/workdir
+            - GIT_CONFIG_KEY_1=safe.directory
+            - GIT_CONFIG_VALUE_1=*
     commands:
       - |
         if ! command -v gh >/dev/null 2>&1; then
