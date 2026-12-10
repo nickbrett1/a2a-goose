@@ -94,6 +94,42 @@ class Answer(unittest.TestCase):
         }
         self.assertEqual(Pipe._answer(payload), "done")
 
+    def test_a_token_streamed_answer_is_concatenated_not_newline_joined(self):
+        # Measured 2026-12-09 on the NAS: the agent streams its answer as one
+        # artifact *per chunk*, every chunk carrying the same artifactId, and
+        # LiteLLM relays each as its own list entry. The old flat
+        # `"\n".join(texts)` turned that into one word per line in Open WebUI.
+        payload = {
+            "result": {
+                "task": {
+                    "status": {"state": "TASK_STATE_COMPLETED"},
+                    "artifacts": [
+                        {"artifactId": "answer", "name": "answer", "parts": [{"text": "The"}]},
+                        {"artifactId": "answer", "name": "answer", "parts": [{"text": " quick"}]},
+                        {"artifactId": "answer", "name": "answer", "parts": [{"text": " brown"}]},
+                        {"artifactId": "answer", "name": "answer", "parts": [{"text": " fox."}]},
+                    ],
+                }
+            }
+        }
+        self.assertEqual(Pipe._answer(payload), "The quick brown fox.")
+
+    def test_distinct_artifacts_stay_distinct(self):
+        # Only chunks of the *same* artifact concatenate; a second deliverable
+        # is still a separate block.
+        payload = {
+            "result": {
+                "task": {
+                    "status": {"state": "TASK_STATE_COMPLETED"},
+                    "artifacts": [
+                        {"artifactId": "answer", "parts": [{"text": "Answer body."}]},
+                        {"artifactId": "notes", "parts": [{"text": "A note."}]},
+                    ],
+                }
+            }
+        }
+        self.assertEqual(Pipe._answer(payload), "Answer body.\n\nA note.")
+
     def test_an_unwrapped_task_is_read_the_same_way(self):
         # LiteLLM relays rather than rewrites, but the route's own wrapper has
         # changed shape between versions - so both are walked.

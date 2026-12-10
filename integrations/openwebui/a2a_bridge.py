@@ -283,19 +283,41 @@ class Pipe:
         status = task.get("status") or {}
         state = status.get("state")
 
-        texts = [
-            part["text"]
-            for artifact in task.get("artifacts") or []
-            for part in artifact.get("parts") or []
-            if part.get("text")
-        ]
+        # PATCH (nas 2026-12-09): the agent streams its answer as one artifact
+        # *per chunk*, and every chunk carries the same artifactId. LiteLLM
+        # relays each streamed artifact-update as its own list entry instead of
+        # merging them by artifactId, so the old flat `"\n".join(texts)` put a
+        # newline between every token: measured payloads carry
+        # ["The", " quick", " brown", …] as 11 artifacts all named `answer`,
+        # which rendered as one word per line. Chunks of one artifact are
+        # therefore concatenated with no separator; only genuinely distinct
+        # artifacts (different artifactId, e.g. an answer plus attachments) get
+        # a paragraph break.
+        chunks: dict[str, list[str]] = {}
+        unnamed = 0
+        for artifact in task.get("artifacts") or []:
+            pieces = [
+                part["text"]
+                for part in artifact.get("parts") or []
+                if part.get("text")
+            ]
+            if not pieces:
+                continue
+            key = artifact.get("artifactId") or artifact.get("name")
+            if not key:
+                unnamed += 1
+                key = f"__unnamed_{unnamed}"
+            chunks.setdefault(key, []).extend(pieces)
+
+        texts = ["".join(pieces) for pieces in chunks.values() if pieces]
         if not texts:
             # A turn that answered in a status message rather than an artifact.
-            texts = [
+            joined = "".join(
                 part["text"]
                 for part in (status.get("message") or {}).get("parts") or []
                 if part.get("text")
-            ]
+            )
+            texts = [joined] if joined else []
 
         if state and state != COMPLETED and not texts:
             # Naming the state is the point: `TASK_STATE_INPUT_REQUIRED` is a
@@ -304,7 +326,7 @@ class Pipe:
             reason = status.get("error") or status.get("message") or state
             raise RuntimeError(f"the turn ended {state}: {reason}")
 
-        return "\n".join(texts) if texts else ""
+        return "\n\n".join(texts) if texts else ""
 
     @staticmethod
     def _last_user_message(body) -> str:
