@@ -27,6 +27,23 @@ reason the bridge became a manifold: a hand-maintained roster is invisible when
 it is wrong. An agent that comes up is askable immediately; one that is cleared
 is not offered.
 
+## One endpoint per agent, for clients that pick servers
+
+MCP clients do not all let a human choose a *tool*: Open WebUI 0.14 lists the
+MCP **servers** it is configured with, and everything behind one server is
+reachable only by selecting that server. So the same roster is also served
+path-based — `POST /mcp/nas-goose` is an MCP app exposing exactly that agent's
+tool — and a user can pick an agent directly. `/mcp` stays as it was, with the
+generic pair and every per-agent tool, so existing clients are unaffected.
+
+These routes are fixed at startup (`build_app`, fed by
+`startup_agent_entries`), unlike the per-agent tools on `/mcp`: an agent
+registered later gets a tool at the next `tools/list` but needs a restart for
+its own endpoint. A registry that is unreachable at startup costs only the
+endpoints; `/mcp` still serves the two generic tools. Each endpoint has its own
+session manager, so a client must stay on the path it connected to for the life
+of its session.
+
 ## What it does not expect the protocol to do
 
 Both measurements this rests on were taken in `spikes/S15.md`:
@@ -66,10 +83,13 @@ can outlive the call.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import uuid
-from typing import Annotated, Any
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Annotated, Any, AsyncIterator
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -77,6 +97,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import TextContent
 from mcp.types import Tool as MCPTool
 from pydantic import Field
+from starlette.applications import Starlette
+from starlette.routing import Mount
 
 logger = logging.getLogger(__name__)
 
@@ -197,14 +219,7 @@ class AgentToolsMCP(FastMCP):
             # FastMCP unchanged — including its unknown-tool error.
             return await super().call_tool(name, arguments)
 
-        message = str((arguments or {}).get("message") or "")
-        try:
-            text = await send(entry["agent_id"], message)
-        except httpx.TimeoutException:
-            return [TextContent(type="text", text=timeout_reply(entry["agent_name"]))]
-        if not text.strip():
-            text = f"{entry['agent_name']} finished the turn without an answer."
-        return [TextContent(type="text", text=text)]
+        return await call_agent(entry, arguments)
 
 
 mcp = AgentToolsMCP(
@@ -662,6 +677,189 @@ def agent_tool(entry: dict[str, str]) -> MCPTool:
     )
 
 
+async def call_agent(
+    entry: dict[str, str], arguments: dict[str, Any]
+) -> list[TextContent]:
+    """One per-agent tool call: the agent id is already bound.
+
+    Shared by the per-agent tools on `/mcp` and by each per-agent endpoint, so
+    both surfaces delegate to the same `send()` path and produce the same reply
+    — including the timeout text, which is a fact about the call rather than
+    about the transport it arrived on.
+    """
+    message = str((arguments or {}).get("message") or "")
+    try:
+        text = await send(entry["agent_id"], message)
+    except httpx.TimeoutException:
+        return [TextContent(type="text", text=timeout_reply(entry["agent_name"]))]
+    if not text.strip():
+        text = f"{entry['agent_name']} finished the turn without an answer."
+    return [TextContent(type="text", text=text)]
+
+
+class AgentEndpointMCP(FastMCP):
+    """A one-agent MCP app: exactly one tool, the agent bound by the route.
+
+    The tool is the *same* `agent_tool` the single `/mcp` endpoint offers for
+    that agent — same name, description and schema — so a client that has seen
+    `nas-goose` through `/mcp` sees the identical tool at `/mcp/nas-goose`.
+    `list_tools` does not consult the registry: the route was built from the
+    roster at startup, and that binding is the whole point of the endpoint.
+    """
+
+    def __init__(self, entry: dict[str, str], **kwargs: Any) -> None:
+        super().__init__(f"a2a-agent-{entry['name']}", **kwargs)
+        self.entry = entry
+        self.agent_tool_def = agent_tool(entry)
+
+    async def list_tools(self) -> list[MCPTool]:
+        return [self.agent_tool_def]
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name != self.agent_tool_def.name:
+            # An unknown name gets FastMCP's own unknown-tool error, exactly as
+            # it would on the full server.
+            return await super().call_tool(name, arguments)
+        return await call_agent(self.entry, arguments)
+
+
+async def startup_agent_entries() -> list[dict[str, str]]:
+    """The roster the per-agent endpoints are built from, read once at startup.
+
+    Unlike `/mcp`, whose per-agent tools are recomputed on every `tools/list`,
+    these routes are fixed for the life of the process: an agent registered
+    after this runs needs a restart to get its own endpoint. A registry that is
+    unreachable at startup is not fatal — `/mcp` still serves the generic pair,
+    there are simply no per-agent endpoints — and is logged once here.
+    """
+    try:
+        agents = await registry()
+    except Exception as exc:  # noqa: BLE001 - degradation is the point
+        logger.warning(
+            "agent registry unreachable at startup (%s); "
+            "serving /mcp without per-agent endpoints",
+            exc,
+        )
+        return []
+    return per_agent_tools(agents)
+
+
+ENDPOINT_PREFIX = "/mcp"
+
+
+class EndpointDispatch:
+    """Path-based dispatch: `/mcp` plus one exact path per agent.
+
+    A Starlette `Mount` would introduce a trailing-slash redirect for every
+    endpoint (`/mcp/nas-goose` without its slash does not match a mount, but
+    `/mcp/nas-goose/` does), and a redirect in the middle of an MCP session is
+    an avoidable way to lose a POST. This rewrites the path instead, so both
+    spellings reach the same sub-app and the sub-app sees its own root.
+    """
+
+    def __init__(self, base_app: Any, agent_apps: dict[str, Any]) -> None:
+        self.base_app = base_app
+        self.agent_apps = agent_apps
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.base_app(scope, receive, send)
+            return
+
+        path = scope.get("path") or "/"
+        if path.rstrip("/") == ENDPOINT_PREFIX:
+            if path != ENDPOINT_PREFIX:
+                scope = dict(scope, path=ENDPOINT_PREFIX)
+            await self.base_app(scope, receive, send)
+            return
+
+        if path.startswith(f"{ENDPOINT_PREFIX}/"):
+            key = path.rstrip("/")
+            app = self.agent_apps.get(key)
+            if app is not None:
+                child = dict(scope, path="/", root_path=scope.get("root_path", "") + key)
+                await app(child, receive, send)
+                return
+            await self.not_found(send, path)
+            return
+
+        # Not ours: let the base app answer (a 404, or any route a future
+        # version adds next to /mcp).
+        await self.base_app(scope, receive, send)
+
+    async def not_found(self, send: Any, path: str) -> None:
+        body = json.dumps(
+            {
+                "error": f"no MCP endpoint at {path}",
+                "endpoints": [ENDPOINT_PREFIX, *sorted(self.agent_apps)],
+            }
+        ).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 404,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+def build_app(
+    entries: list[dict[str, str]], base_mcp: AgentToolsMCP | None = None
+) -> Starlette:
+    """The served ASGI app: `/mcp` unchanged, plus `/mcp/<agent>` per entry.
+
+    One `FastMCP.streamable_http_app()` per agent gives each route its own
+    session manager, and the top-level lifespan enters all of them (plus the
+    base app's) for the life of the process. A client therefore gets a session
+    — when it uses one at all — scoped to the path it connected to, and must
+    keep using that path for the life of the session. In stateless mode, as
+    here, there is no session id to carry and the rule costs nothing.
+    """
+    base = (base_mcp or mcp).streamable_http_app()
+
+    agent_apps: dict[str, Any] = {}
+    for entry in entries:
+        endpoint = AgentEndpointMCP(
+            entry,
+            instructions=(
+                f"This server exposes exactly one tool: {entry['name']!r}, which "
+                f"sends a message to the A2A agent {entry['agent_name']!r}. "
+                f"One call waits up to {TIMEOUT_SECONDS:g} s for an answer."
+            ),
+            host=MCP_HOST,
+            port=MCP_PORT,
+            streamable_http_path="/",
+            stateless_http=True,
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=False
+            ),
+        )
+        agent_apps[f"{ENDPOINT_PREFIX}/{entry['name']}"] = endpoint.streamable_http_app()
+
+    dispatch = EndpointDispatch(base, agent_apps)
+
+    @asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(base.router.lifespan_context(base))
+            for endpoint_app in agent_apps.values():
+                await stack.enter_async_context(
+                    endpoint_app.router.lifespan_context(endpoint_app)
+                )
+            yield
+
+    app = Starlette(routes=[Mount("/", app=dispatch)], lifespan=lifespan)
+    # Named for tests and for anyone reading a crash trace: which routes a
+    # deployment actually got.
+    app.agent_apps = agent_apps
+    return app
+
+
+
 # --------------------------------------------------------------------------- #
 # The tools
 # --------------------------------------------------------------------------- #
@@ -773,5 +971,19 @@ async def ask_agent(
     return text
 
 
+def serve() -> None:
+    """Serve `/mcp` and, once, one endpoint per agent registered at startup."""
+    entries = asyncio.run(startup_agent_entries())
+    if entries:
+        logger.info(
+            "per-agent endpoints: %s",
+            ", ".join(f"{ENDPOINT_PREFIX}/{entry['name']}" for entry in entries),
+        )
+
+    import uvicorn
+
+    uvicorn.run(build_app(entries), host=MCP_HOST, port=MCP_PORT, log_level="info")
+
+
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    serve()

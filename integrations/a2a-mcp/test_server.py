@@ -24,6 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from unittest.mock import AsyncMock
 
+import httpx
+
 import server
 
 # Captured from the live chain (LiteLLM → a2a-lf), via spikes/S15.md §7.
@@ -632,3 +634,283 @@ class ThroughTheWire(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PerAgentEndpoints(unittest.TestCase):
+    """One streamable-HTTP MCP endpoint per agent, path-based.
+
+    `/mcp` is unchanged; each agent registered at startup also gets
+    `/mcp/<sanitised-name>`, whose app offers exactly that agent's tool. The
+    requests below are real JSON-RPC POSTs over the composed ASGI app, so the
+    routing, the per-app session manager and the bound agent id are all
+    exercised rather than assumed.
+    """
+
+    def app(self, entries):
+        # A fresh FastMCP per test: each app owns a session manager, and a
+        # manager may only be run once. The module-level `mcp` is left to the
+        # tests above, which never start a lifespan.
+        base = server.AgentToolsMCP(
+            "a2a-agents",
+            host=server.MCP_HOST,
+            port=server.MCP_PORT,
+            stateless_http=True,
+            transport_security=server.TransportSecuritySettings(
+                enable_dns_rebinding_protection=False
+            ),
+        )
+        # The generic pair is registered by the decorators on the module-level
+        # `mcp`; this instance serves the same tool objects. Only the session
+        # manager differs, and that is the point: it may only be run once.
+        base._tool_manager = server.mcp._tool_manager
+        return server.build_app(entries, base_mcp=base)
+
+    def with_app(self, entries, roster):
+        """Build the app; `run(scenario)` drives it inside its lifespan."""
+        registry = mock.patch.object(server, "registry", AsyncMock(return_value=roster))
+        registry.start()
+        self.addCleanup(registry.stop)
+
+        app = self.app(entries)
+
+        async def run(scenario):
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://a2a-mcp",
+                ) as client:
+                    return await scenario(client)
+
+        return app, run
+
+    async def rpc(self, client, path, method, params=None, request_id=1):
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        payload = {"jsonrpc": "2.0", "id": request_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        response = await client.post(path, json=payload, headers=headers)
+        body = None
+        for line in response.text.splitlines():
+            if line.startswith("data: "):
+                body = json.loads(line[6:])
+        return response, body
+
+    def test_one_route_per_registry_agent_and_none_for_generic_names(self):
+        roster = [
+            AGENT,
+            MAC,
+            agent("tiny-goose"),
+            agent("tiny.goose", "33333333-0000-0000-0000-000000000000"),
+            agent("list_agents", "44444444-0000-0000-0000-000000000000"),
+            agent("ask_agent", "55555555-0000-0000-0000-000000000000"),
+        ]
+        entries = server.per_agent_tools(roster)
+        app = self.app(entries)
+
+        self.assertEqual(
+            set(app.agent_apps),
+            {
+                "/mcp/nas-goose",
+                "/mcp/mac-studio",
+                "/mcp/tiny-goose",
+                "/mcp/tiny_goose",
+                # A generic tool's name is never taken by an agent endpoint,
+                # exactly as on /mcp: the group is disambiguated by agent id.
+                "/mcp/list_agents_44444444",
+                "/mcp/ask_agent_55555555",
+            },
+        )
+        # The deployment's two expected paths, spelled as a client will type
+        # them.
+        self.assertIn("/mcp/nas-goose", app.agent_apps)
+        self.assertIn("/mcp/tiny-goose", app.agent_apps)
+        self.assertNotIn("/mcp/list_agents", app.agent_apps)
+        self.assertNotIn("/mcp/ask_agent", app.agent_apps)
+
+    def test_an_agent_endpoint_exposes_exactly_one_tool(self):
+        roster = [AGENT, agent("tiny-goose", "ffffffff-0000-0000-0000-000000000000")]
+        entries = server.per_agent_tools(roster)
+        expected = {entry["name"]: entry for entry in entries}["tiny-goose"]
+        app, run = self.with_app(entries, roster)
+
+        async def scenario(client):
+            response, body = await self.rpc(client, "/mcp/tiny-goose", "tools/list")
+            self.assertEqual(response.status_code, 200)
+            return body["result"]["tools"]
+
+        tools = asyncio.run(run(scenario))
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]["name"], "tiny-goose")
+        # Same name, description and schema as the per-agent tool on /mcp.
+        on_mcp = agent_tool_payload(expected)
+        self.assertEqual(tools[0]["name"], on_mcp["name"])
+        self.assertEqual(tools[0]["description"], on_mcp["description"])
+        self.assertEqual(tools[0]["inputSchema"], on_mcp["inputSchema"])
+        self.assertEqual(tools[0]["inputSchema"]["required"], ["message"])
+
+    def test_the_single_endpoint_still_lists_the_full_set(self):
+        roster = [AGENT, MAC, agent("tiny-goose")]
+        entries = server.per_agent_tools(roster)
+        app, run = self.with_app(entries, roster)
+
+        async def scenario(client):
+            response, body = await self.rpc(client, "/mcp", "tools/list")
+            self.assertEqual(response.status_code, 200)
+            return {tool["name"] for tool in body["result"]["tools"]}
+
+        self.assertEqual(
+            asyncio.run(run(scenario)),
+            {"list_agents", "ask_agent", "nas-goose", "mac-studio", "tiny-goose"},
+        )
+
+    def test_an_unknown_agent_path_is_a_clear_404(self):
+        entries = server.per_agent_tools([AGENT])
+        app, run = self.with_app(entries, [AGENT])
+
+        async def scenario(client):
+            responses = [
+                await client.post("/mcp/windows-box", json={}),
+                await client.post("/mcp/nas-goose/extra", json={}),
+            ]
+            return responses
+
+        first, nested = asyncio.run(run(scenario))
+        self.assertEqual(first.status_code, 404)
+        self.assertEqual(nested.status_code, 404)
+        body = first.json()
+        self.assertIn("/mcp/windows-box", body["error"])
+        self.assertIn("/mcp/nas-goose", body["endpoints"])
+
+    def test_a_trailing_slash_reaches_the_same_endpoint(self):
+        roster = [AGENT]
+        entries = server.per_agent_tools(roster)
+        app, run = self.with_app(entries, roster)
+
+        async def scenario(client):
+            response, body = await self.rpc(client, "/mcp/nas-goose/", "tools/list")
+            return response.status_code, [tool["name"] for tool in body["result"]["tools"]]
+
+        self.assertEqual(asyncio.run(run(scenario)), (200, ["nas-goose"]))
+
+    def test_the_endpoint_s_tool_call_sends_to_its_bound_agent_id(self):
+        roster = [AGENT, agent("tiny-goose", "ffffffff-0000-0000-0000-000000000000")]
+        entries = server.per_agent_tools(roster)
+        app, run = self.with_app(entries, roster)
+        sent = []
+
+        async def fake_send(agent_id, message, context_id=None):
+            sent.append({"agent_id": agent_id, "message": message})
+            return "alpha"
+
+        async def scenario(client):
+            response, body = await self.rpc(
+                client,
+                "/mcp/tiny-goose",
+                "tools/call",
+                {"name": "tiny-goose", "arguments": {"message": "say alpha"}},
+            )
+            self.assertEqual(response.status_code, 200)
+            return body
+
+        with mock.patch.object(server, "send", fake_send):
+            body = asyncio.run(run(scenario))
+
+        self.assertEqual(body["result"]["content"][0]["text"], "alpha")
+        self.assertEqual(
+            sent,
+            [{"agent_id": "ffffffff-0000-0000-0000-000000000000", "message": "say alpha"}],
+        )
+
+    def test_an_unknown_tool_on_an_endpoint_is_an_error_not_an_answer(self):
+        # The endpoint offers one tool; asking for another must not silently
+        # dispatch it to the bound agent.
+        roster = [AGENT]
+        entries = server.per_agent_tools(roster)
+        app, run = self.with_app(entries, roster)
+        sent = []
+
+        async def fake_send(agent_id, message, context_id=None):
+            sent.append(agent_id)
+            return "alpha"
+
+        async def scenario(client):
+            response, body = await self.rpc(
+                client, "/mcp/nas-goose", "tools/call",
+                {"name": "ask_agent", "arguments": {"message": "hi"}},
+            )
+            return response.status_code, body
+
+        with mock.patch.object(server, "send", fake_send):
+            status, body = asyncio.run(run(scenario))
+
+        self.assertEqual(sent, [])
+        self.assertEqual(status, 200)  # an in-band tool error, not a transport 500
+        self.assertTrue(body["result"]["isError"])
+        self.assertIn("Unknown tool", body["result"]["content"][0]["text"])
+
+
+def agent_tool_payload(entry):
+    """The JSON a client sees for the per-agent tool, as `agent_tool` defines it."""
+    tool = server.agent_tool(entry)
+    return {
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.inputSchema,
+    }
+
+
+class StartupWithoutRegistry(unittest.TestCase):
+    """An unreachable registry costs the per-agent endpoints and nothing else."""
+
+    def test_no_endpoints_are_built_and_the_generic_pair_still_serves(self):
+        with mock.patch.object(
+            server, "registry", AsyncMock(side_effect=RuntimeError("no route"))
+        ), self.assertLogs(server.logger, level="WARNING") as logs:
+            entries = asyncio.run(server.startup_agent_entries())
+
+        self.assertEqual(entries, [])
+        self.assertEqual(len([line for line in logs.output if "unreachable" in line]), 1)
+
+        base = server.AgentToolsMCP(
+            "a2a-agents",
+            host=server.MCP_HOST,
+            port=server.MCP_PORT,
+            stateless_http=True,
+            transport_security=server.TransportSecuritySettings(
+                enable_dns_rebinding_protection=False
+            ),
+        )
+        base._tool_manager = server.mcp._tool_manager
+        app = server.build_app(entries, base_mcp=base)
+        self.assertEqual(app.agent_apps, {})
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://a2a-mcp",
+                ) as client:
+                    response = await client.post(
+                        "/mcp",
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        headers={
+                            "Accept": "application/json, text/event-stream",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    body = None
+                    for line in response.text.splitlines():
+                        if line.startswith("data: "):
+                            body = json.loads(line[6:])
+                    return response.status_code, {t["name"] for t in body["result"]["tools"]}
+
+        with mock.patch.object(
+            server, "registry", AsyncMock(side_effect=RuntimeError("no route"))
+        ):
+            status, names = asyncio.run(run())
+
+        self.assertEqual(status, 200)
+        self.assertEqual(names, {"list_agents", "ask_agent"})

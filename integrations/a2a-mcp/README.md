@@ -13,14 +13,53 @@ as a Tool Server. One server, two consumers, no duplication between them.
 
 ```
 integrations/a2a-mcp/
-├── server.py          the MCP server: a generic pair + one tool per agent
-├── test_server.py     47 tests, run in the image that ships
+├── server.py          the MCP server: a generic pair + one tool/endpoint per agent
+├── test_server.py     55 tests, run in the image that ships
 ├── smoke.py           against a live server: what a client sees, and one real turn
 ├── wire_mcphub.py     registers the server in mcphub and offers it in every group
 ├── requirements.txt   pinned to what Open WebUI 0.11.3 itself runs
 ├── Dockerfile         python:3.12-slim, one dependency tree, unprivileged
 └── compose.yaml       the NAS stack: pulls the GHCR image, no local build
 ```
+
+## Endpoints
+
+| Path | What it is |
+| ---- | ---------- |
+| `POST /mcp` | The single server that has always been here: `list_agents`, `ask_agent`, and one tool per registered agent (computed live, no restart). |
+| `POST /mcp/<agent>` | One agent, on its own Streamable-HTTP MCP endpoint: exactly one tool, with the same name, description and schema as that agent's tool on `/mcp`. A client that lists MCP *servers* — Open WebUI 0.14 does — can select the agent directly instead of selecting “A2A agents” and then picking a tool. |
+
+For the ryzen deployment the paths are:
+
+```
+http://a2a-mcp:8090/mcp/nas-goose
+http://a2a-mcp:8090/mcp/tiny-goose
+```
+
+and through Traefik, `http://100.82.223.13:8092/a2a-mcp/mcp/nas-goose` /
+`…/mcp/tiny-goose`.
+
+The `<agent>` segment is exactly the tool name described under [One tool per
+agent](#one-tool-per-agent): sanitised, collision-resolved, deterministic. An
+unknown path answers `404` with a JSON body naming the endpoints that do exist,
+rather than hanging or falling through to `/mcp`.
+
+**These routes are built once, at startup, from the roster as it was then.** A
+newly registered agent gets a tool on `/mcp` immediately (the next
+`tools/list`), but its own endpoint only after the container is restarted —
+`sudo docker compose restart a2a-mcp` (or whenever watchtower picks up a new
+image). If the registry is unreachable at startup the server still starts,
+still serves `/mcp`, exposes **no** per-agent endpoints, and logs one warning.
+
+Each endpoint has its own MCP app (and therefore its own session manager). A
+client must keep using the path it connected to for the life of its session;
+switching between `/mcp` and `/mcp/<agent>` mid-session is not supported. The
+server currently runs statelessly, so in practice there is no session id to
+carry, but that rule is what makes the per-path isolation correct if stateful
+sessions are ever turned on.
+
+`/mcp` is unchanged; code that used the single endpoint keeps working
+untouched.
 
 ## The tools
 
@@ -57,7 +96,8 @@ The name is derived from `agent_name` deterministically:
   their agent id appended (`goose_11111111`) and the collision is logged. The
   mapping does not depend on roster order.
 
-**No restart is needed when the roster changes.** The set is computed inside
+**No restart is needed for `/mcp` when the roster changes** (the per-agent
+*endpoints* are the exception — see [Endpoints](#endpoints)). The set is computed inside
 `AgentToolsMCP.list_tools` — the method the low-level server calls on every
 `tools/list` — so a newly registered agent appears at the next listing, and a
 removed one disappears. `AgentToolsMCP.call_tool` resolves the same names the
