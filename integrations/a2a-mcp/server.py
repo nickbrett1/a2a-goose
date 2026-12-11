@@ -14,10 +14,18 @@ Open WebUI 0.11+ as a Tool Server.
     list_agents()   the roster, read live from the proxy, on every call
     ask_agent()     one A2A `SendMessage`, answered
 
-Two tools rather than a fixed single-agent binding, for the same reason the
-bridge became a manifold: a hand-maintained roster is invisible when it is
-wrong. An agent that comes up is askable immediately; one that is cleared is
-not offered.
+Those two are the generic escape hatch and keep their exact names and
+signatures. On top of them, `tools/list` is answered from the live roster, so
+every registered agent also gets its own tool (`nas-goose`, `tiny-goose`, …)
+with the agent id bound and only a `message` parameter. A client that lets a
+user pick a tool — rather than asking a model to compose `ask_agent(agent=…)` —
+then has one entry per agent. The per-agent set is computed per `tools/list`
+call, so a newly registered agent appears without restarting this container.
+
+The generic pair exists rather than only a fixed per-agent binding for the same
+reason the bridge became a manifold: a hand-maintained roster is invisible when
+it is wrong. An agent that comes up is askable immediately; one that is cleared
+is not offered.
 
 ## What it does not expect the protocol to do
 
@@ -58,6 +66,7 @@ can outlive the call.
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from typing import Annotated, Any
@@ -65,7 +74,11 @@ from typing import Annotated, Any
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import TextContent
+from mcp.types import Tool as MCPTool
 from pydantic import Field
+
+logger = logging.getLogger(__name__)
 
 # Everything deployment-specific is an environment variable, so the compose file
 # next to this one is the only place a host is described.
@@ -105,7 +118,96 @@ MCP_PORT = int(os.environ.get("MCP_PORT") or 8090)
 # caller rather than being mistaken for an empty answer.
 COMPLETED = "TASK_STATE_COMPLETED"
 
-mcp = FastMCP(
+# The two generic tools are the documented escape hatch, and they are also the
+# names a per-agent tool must never take. They are listed here rather than
+# derived from the tool manager because the name resolution below runs outside
+# a request (in tests, and when a per-agent call arrives before any tools/list),
+# where the manager is not the authority on what a caller may already know.
+GENERIC_TOOL_NAMES = frozenset({"list_agents", "ask_agent"})
+# MCP clients are not required to accept a longer tool name, and the protocol's
+# own guidance is 64 characters.
+TOOL_NAME_MAX = 64
+
+
+class AgentToolsMCP(FastMCP):
+    """FastMCP, plus one tool per agent in the live registry.
+
+    The per-agent set is computed inside `list_tools`, which the low-level
+    server calls on **every** `tools/list` request (`_setup_handlers` binds the
+    handler to this method). That is the zero-restart property: registering a
+    new agent in LiteLLM makes its tool appear the next time a client lists
+    tools, with no container recreate. `call_tool` resolves the same names the
+    same way, so a tool the client saw a moment ago is callable even though it
+    was never registered with the tool manager.
+
+    Neither hook fetches the registry at import time, so an unreachable proxy
+    costs the per-agent tools and nothing else: `list_agents` and `ask_agent`
+    are registered with `@mcp.tool()` and are served regardless. The failure is
+    logged once (per outage) rather than on every poll.
+
+    If a future SDK stops routing `tools/list` through `list_tools`, the place
+    to change is `AgentToolsMCP.list_tools` / `AgentToolsMCP.call_tool`; the
+    alternative — registering tools at startup — would require a restart after
+    every roster change.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Names computed by the last `list_tools`, so a call for a tool the
+        # client just saw does not re-read the registry first. Purely a cache:
+        # a miss refreshes it, and nothing here is authoritative.
+        self._agent_tools: dict[str, dict[str, str]] = {}
+        self._registry_failure_logged = False
+
+    async def _refresh_agent_tools(self) -> dict[str, dict[str, str]]:
+        try:
+            agents = await registry()
+        except Exception as exc:  # noqa: BLE001 - degradation is the point
+            if not self._registry_failure_logged:
+                logger.warning(
+                    "agent registry unreachable (%s); offering only list_agents/ask_agent",
+                    exc,
+                )
+                self._registry_failure_logged = True
+            self._agent_tools = {}
+            return self._agent_tools
+
+        if self._registry_failure_logged:
+            logger.info("agent registry reachable again; per-agent tools restored")
+            self._registry_failure_logged = False
+        self._agent_tools = {entry["name"]: entry for entry in per_agent_tools(agents)}
+        return self._agent_tools
+
+    async def list_tools(self) -> list[MCPTool]:
+        tools = await super().list_tools()
+        entries = await self._refresh_agent_tools()
+        tools.extend(agent_tool(entry) for entry in entries.values())
+        return tools
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any]
+    ) -> Any:
+        entry = self._agent_tools.get(name)
+        if entry is None and name not in GENERIC_TOOL_NAMES:
+            # Either the client called a per-agent tool without listing first,
+            # or the agent is new since the last listing. Ask the registry.
+            entry = (await self._refresh_agent_tools()).get(name)
+        if entry is None:
+            # `list_agents`, `ask_agent`, and unknown names all go through
+            # FastMCP unchanged — including its unknown-tool error.
+            return await super().call_tool(name, arguments)
+
+        message = str((arguments or {}).get("message") or "")
+        try:
+            text = await send(entry["agent_id"], message)
+        except httpx.TimeoutException:
+            return [TextContent(type="text", text=timeout_reply(entry["agent_name"]))]
+        if not text.strip():
+            text = f"{entry['agent_name']} finished the turn without an answer."
+        return [TextContent(type="text", text=text)]
+
+
+mcp = AgentToolsMCP(
     "a2a-agents",
     instructions=(
         "Hand work to the user's own A2A agents. They are separate agent "
@@ -399,6 +501,167 @@ def resolve(agents: list[dict[str, Any]], wanted: str) -> dict[str, Any]:
     )
 
 
+def timeout_reply(name: str) -> str:
+    """What a caller learns when *this* process gave up on a turn.
+
+    A deadline is not a failure of the agent. Saying so — and saying what it
+    would take to keep the result — is the difference between a model that
+    retries the same doomed call and one that changes the ask.
+    """
+    return (
+        f"Gave up waiting for {name} after {TIMEOUT_SECONDS:g} s. "
+        "The turn was not cancelled by this: the agent is most likely still "
+        "working, with nobody listening. If the task is a long one, send it "
+        "again (same context_id to stay in the same conversation) and ask it "
+        "to write its result down where you can read it, then collect that."
+    )
+
+
+# --------------------------------------------------------------------------- #
+# One tool per agent: the names, and the tools built from them
+# --------------------------------------------------------------------------- #
+
+
+def _name_characters(text: str) -> str:
+    """Lowercase, `[^a-z0-9_-]` → `_`, runs collapsed, ends trimmed."""
+    name = "".join(
+        character
+        if ("a" <= character <= "z") or ("0" <= character <= "9") or character in "_-"
+        else "_"
+        for character in (text or "").lower()
+    )
+    while "__" in name:
+        name = name.replace("__", "_")
+    return name.strip("_-")
+
+
+def sanitise_tool_name(text: str) -> str:
+    """A registry name, as an MCP tool name.
+
+    Lowercase; every character outside `[a-z0-9_-]` becomes `_`; runs of `_`
+    collapse; a leading digit is prefixed (`agent_`) because a tool name that
+    starts with one is not portable across MCP clients; the result is at most
+    `TOOL_NAME_MAX` characters and never empty.
+
+    Deterministic: the same agent name always produces the same tool name, so
+    a client that saw `nas-goose` last week still calls `nas-goose` today.
+    """
+    name = _name_characters(text)
+    if name[:1].isdigit():
+        name = f"agent_{name}"
+    name = name[:TOOL_NAME_MAX].rstrip("_-")
+    return name or "agent"
+
+
+def agent_tool_name(agent: dict[str, Any], *, disambiguate: bool = False) -> str:
+    """The tool name for one agent.
+
+    `disambiguate` appends the first eight characters of the agent's id. It is
+    used when two agents sanitise to the same name, or when one would take a
+    generic tool's name — the id is the stable thing the registry guarantees,
+    and a name that silently pointed at the wrong machine would be worse than a
+    long one.
+    """
+    base = sanitise_tool_name(name_of(agent) or str(agent.get("agent_id") or ""))
+    if not disambiguate:
+        return base
+
+    # The raw slug, not `sanitise_tool_name`: a UUID's leading digit is not a
+    # digit-led tool name here, it is an identifier, and `agent_` would waste
+    # the eight characters that distinguish two rows.
+    ident = _name_characters(str(agent.get("agent_id") or ""))[:8] or "agent"
+    stem = base[: TOOL_NAME_MAX - len(ident) - 1].rstrip("_-")
+    return f"{stem}_{ident}"[:TOOL_NAME_MAX]
+
+
+# Collisions are a property of the roster, not of a request, so log each pair
+# once rather than on every `tools/list` a client happens to send.
+_logged_name_collisions: set[tuple[str, str]] = set()
+
+
+def per_agent_tools(agents: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """`[{name, agent_id, agent_name}]`, one entry per registered agent.
+
+    Collisions are resolved for the *whole group* rather than first-come: two
+    agents with the same name both get their id suffix, so the mapping does not
+    depend on the order the registry listed them in. A clashing pair is logged
+    once.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for agent in agents:
+        grouped.setdefault(agent_tool_name(agent), []).append(agent)
+
+    entries: list[dict[str, str]] = []
+    used: set[str] = set()
+    for base, members in grouped.items():
+        collides = len(members) > 1 or base in GENERIC_TOOL_NAMES
+        for agent in members:
+            name = agent_tool_name(agent, disambiguate=collides)
+            if name != base:
+                key = (base, name)
+                if key not in _logged_name_collisions:
+                    _logged_name_collisions.add(key)
+                    logger.warning(
+                        "agent tool name %r disambiguated from %r (agent_id %s)",
+                        name,
+                        base,
+                        agent.get("agent_id"),
+                    )
+
+            # Even an id-suffixed name can theoretically repeat (two rows that
+            # share a name and an id prefix); make it unique without losing
+            # determinism for the normal case.
+            candidate, bump = name, 2
+            while candidate in used:
+                suffix = f"_{bump}"
+                candidate = name[: TOOL_NAME_MAX - len(suffix)].rstrip("_-") + suffix
+                bump += 1
+            used.add(candidate)
+
+            entries.append(
+                {
+                    "name": candidate,
+                    "agent_id": str(agent.get("agent_id") or ""),
+                    "agent_name": name_of(agent) or str(agent.get("agent_id") or ""),
+                }
+            )
+    return entries
+
+
+def agent_tool(entry: dict[str, str]) -> MCPTool:
+    """The MCP tool for one agent: one parameter, the agent already bound."""
+    name, agent_name = entry["name"], entry["agent_name"]
+    return MCPTool(
+        name=name,
+        description=(
+            f"Send one message to the A2A agent {agent_name!r} and return its "
+            "answer. The agent is already bound to this tool — call it with "
+            "just the message.\n\n"
+            "The agent is a separate process with its own conversation: it "
+            "cannot see this chat, so give it everything it needs and send "
+            "work it can carry out on its own.\n\n"
+            f"{DEADLINE}\n\n"
+            "Its answer is returned verbatim — quote or summarise it rather "
+            "than inventing what it would say. To continue the agent's "
+            "conversation with a context_id, use ask_agent instead."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "description": (
+                        f"What to ask or tell {agent_name!r}, phrased so it "
+                        "stands on its own: it is a separate agent with its "
+                        "own conversation, and it cannot see this chat."
+                    ),
+                }
+            },
+            "required": ["message"],
+        },
+    )
+
+
 # --------------------------------------------------------------------------- #
 # The tools
 # --------------------------------------------------------------------------- #
@@ -504,16 +767,7 @@ async def ask_agent(
     try:
         text = await send(str(chosen.get("agent_id")), message, context_id)
     except httpx.TimeoutException:
-        # A deadline is not a failure of the agent. Saying so — and saying what
-        # it would take to keep the result — is the difference between a model
-        # that retries the same doomed call and one that changes the ask.
-        return (
-            f"Gave up waiting for {name_of(chosen)} after {TIMEOUT_SECONDS:g} s. "
-            "The turn was not cancelled by this: the agent is most likely still "
-            "working, with nobody listening. If the task is a long one, send it "
-            "again (same context_id to stay in the same conversation) and ask it "
-            "to write its result down where you can read it, then collect that."
-        )
+        return timeout_reply(name_of(chosen))
     if not text.strip():
         return f"{name_of(chosen)} finished the turn without an answer."
     return text
