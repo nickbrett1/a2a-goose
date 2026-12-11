@@ -13,8 +13,8 @@ as a Tool Server. One server, two consumers, no duplication between them.
 
 ```
 integrations/a2a-mcp/
-├── server.py          the MCP server: two tools, one proxy
-├── test_server.py     27 tests, run in the image that ships
+├── server.py          the MCP server: a generic pair + one tool per agent
+├── test_server.py     47 tests, run in the image that ships
 ├── smoke.py           against a live server: what a client sees, and one real turn
 ├── wire_mcphub.py     registers the server in mcphub and offers it in every group
 ├── requirements.txt   pinned to what Open WebUI 0.11.3 itself runs
@@ -22,7 +22,9 @@ integrations/a2a-mcp/
 └── compose.yaml       the NAS stack: pulls the GHCR image, no local build
 ```
 
-## The two tools
+## The tools
+
+### The generic pair (unchanged)
 
 | Tool | What it does |
 | ---- | ------------ |
@@ -34,6 +36,41 @@ is phrased in prose: `the nas agent` → `nas` → `nas-goose`. Exact match firs
 then a unique substring either way round. An unknown *or ambiguous* name is an
 error that **lists the roster**, so a model corrects itself in one step instead of
 guessing twice.
+
+### One tool per agent
+
+`tools/list` is answered from the **live registry**, so every registered agent
+also gets its own tool: `nas-goose`, `tiny-goose`, … Each takes a single
+`message` argument, has the agent id pre-bound, and delegates to the same
+`SendMessage` path as `ask_agent` — it is the tool to pick when a client (Open
+WebUI, a tool-aware UI) lets a human choose an agent rather than asking a model
+to compose `ask_agent(agent="nas-goose", …)`.
+
+The name is derived from `agent_name` deterministically:
+
+- lowercased; every character outside `[a-z0-9_-]` becomes `_`, runs of `_`
+  collapse (`tiny.goose` → `tiny_goose`, `mac studio` → `mac_studio`);
+- a leading digit is prefixed (`2fast` → `agent_2fast`);
+- truncated to 64 characters, with a never-empty fallback of `agent`;
+- if two agents sanitise to the same name, or one would take `list_agents` /
+  `ask_agent`, **all** members of that group get the first eight characters of
+  their agent id appended (`goose_11111111`) and the collision is logged. The
+  mapping does not depend on roster order.
+
+**No restart is needed when the roster changes.** The set is computed inside
+`AgentToolsMCP.list_tools` — the method the low-level server calls on every
+`tools/list` — so a newly registered agent appears at the next listing, and a
+removed one disappears. `AgentToolsMCP.call_tool` resolves the same names the
+same way (falling back to a fresh registry read on a cache miss), so a tool a
+client has just seen is callable even though it was never statically registered.
+If a future `mcp` SDK stops routing `tools/list` through `list_tools`, the two
+methods to change are `AgentToolsMCP.list_tools` / `AgentToolsMCP.call_tool` in
+`server.py`; the fallback design — registering at startup — would need a
+container restart after every roster change.
+
+If the registry is unreachable at listing time, `tools/list` degrades to the two
+generic tools (the per-agent set is empty) and logs the failure once per outage;
+the server still starts and still serves `list_agents` / `ask_agent`.
 
 Three things are deliberately *not* done here, each for a measured reason
 ([`../../spikes/S15.md`](../../spikes/S15.md)):
@@ -99,8 +136,13 @@ python3 wire_mcphub.py --all-groups            # reads MCPHUB_ADMIN_PASSWORD
 It creates one mcphub server (`a2a`, `type: streamable-http`,
 `url: http://a2a-mcp:8090/mcp`) and adds it to **every** group, so whichever group
 endpoint a client uses — `/mcp/core`, `/mcp/dev`, `/mcp/container`, … — it now
-also offers `a2a-list_agents` and `a2a-ask_agent`. That is the same footing the
-memos tools have: foundational, everywhere.
+also offers `a2a-list_agents`, `a2a-ask_agent`, and one entry per registered
+agent (`a2a-nas-goose`, `a2a-tiny-goose`, …). That is the same footing the
+memos tools have: foundational, everywhere. mcphub caches the tool list from
+when it connected, so a **newly registered agent** shows up there after
+`POST /api/servers/a2a/reload` (the server itself needs no restart); tools a
+client reads directly from this server pick up the new roster on their next
+`tools/list`.
 
 Two things about mcphub's API are worth knowing, and the script exists so nobody
 has to rediscover them:
@@ -165,7 +207,7 @@ run in the image they ship in:
 ```bash
 cd /volumeUSB1/usbshare/docker/a2a-mcp
 sudo docker run --rm -v "$PWD/test_server.py":/app/test_server.py -w /app \
-    a2a-mcp:latest python -m unittest -v test_server        # 27 tests
+    a2a-mcp:latest python -m unittest -v test_server        # 47 tests
 ```
 
 They cover the three things the design leans on: addressing (`/a2a` → `/v1/agents`
@@ -190,7 +232,7 @@ sudo docker run --rm --network ai_proxy -e MCP_URL=http://mcphub:3000/mcp/core \
 
 | What | Result |
 | ---- | ------ |
-| 27 tests in the image | `OK` |
+| 27 tests in the image (the count before per-agent tools; now 47) | `OK` |
 | `smoke.py` direct to the server | `a2a-agents 1.27.2`; tools `['list_agents', 'ask_agent']`; `ask_agent('the nas agent', …)` → `NAS` (14.7 s, cold) |
 | `smoke.py` through `/mcp/core` | `mcphub_core_group 1.0.38`; tools `memos-*`, `fetch-fetch`, `a2a-list_agents`, `a2a-ask_agent`; a turn → `hub` |
 | mcphub | connected, 2 tools, added to all 9 groups (`core`, `media`, `container`, `llm-cost`, `dev`, `ops`, `dev-ui`, `doppler`, `vikunja`) |

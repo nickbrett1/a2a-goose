@@ -21,6 +21,8 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+from unittest.mock import AsyncMock
 
 import server
 
@@ -228,6 +230,11 @@ class Tools(unittest.TestCase):
     """What a model is actually offered."""
 
     def setUp(self):
+        # `tools/list` now reads the roster, so an empty, local stub keeps this
+        # class about the two generic tools rather than about DNS.
+        self._registry = mock.patch.object(server, "registry", AsyncMock(return_value=[]))
+        self._registry.start()
+        self.addCleanup(self._registry.stop)
         self.tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
 
     def test_both_tools_are_exposed(self):
@@ -264,6 +271,193 @@ class Tools(unittest.TestCase):
         description = self.tools["list_agents"].description
         self.assertNotIn("\n    ", description)
         self.assertIn("\n\n", description)
+
+
+def agent(name, agent_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"):
+    return {"agent_id": agent_id, "agent_name": name, "agent_card_params": {}}
+
+
+class PerAgentTools(unittest.TestCase):
+    """One tool per agent in the roster, computed from the live registry.
+
+    The registry and the A2A call are both mocked: these tests are about the
+    names a client is offered and the agent id a call is bound to, not about
+    the network.
+    """
+
+    def setUp(self):
+        # Each test starts from a cold cache, as a fresh process would.
+        server.mcp._agent_tools = {}
+        server.mcp._registry_failure_logged = False
+
+    def use_roster(self, agents):
+        patcher = mock.patch.object(
+            server, "registry", AsyncMock(return_value=agents)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tools(self):
+        return {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+
+    def test_one_tool_per_registry_agent_alongside_the_generic_pair(self):
+        self.use_roster([AGENT, MAC, agent("tiny-goose")])
+        tools = self.tools()
+
+        self.assertEqual(
+            set(tools) - server.GENERIC_TOOL_NAMES,
+            {"nas-goose", "mac-studio", "tiny-goose"},
+        )
+        # The generic tools are still there, under their exact names.
+        self.assertIn("list_agents", tools)
+        self.assertIn("ask_agent", tools)
+
+    def test_the_nas_and_tiny_names_are_what_the_deployment_expects(self):
+        # The two agents the ryzen deployment runs, by name, with no surprises.
+        self.assertEqual(server.sanitise_tool_name("nas-goose"), "nas-goose")
+        self.assertEqual(server.sanitise_tool_name("tiny-goose"), "tiny-goose")
+
+    def test_names_are_sanitised_for_hyphens_dots_and_spaces(self):
+        self.assertEqual(server.sanitise_tool_name("tiny.goose"), "tiny_goose")
+        self.assertEqual(server.sanitise_tool_name("mac studio"), "mac_studio")
+        self.assertEqual(server.sanitise_tool_name("NAS  Goose!"), "nas_goose")
+        self.assertEqual(server.sanitise_tool_name("..."), "agent")
+
+    def test_a_leading_digit_is_prefixed_and_long_names_are_truncated(self):
+        self.assertEqual(server.sanitise_tool_name("2fast"), "agent_2fast")
+        long_name = "x" * 100
+        self.assertEqual(len(server.sanitise_tool_name(long_name)), 64)
+        self.assertEqual(server.sanitise_tool_name(long_name), "x" * 64)
+
+    def test_a_tool_never_collides_with_the_generic_pair(self):
+        self.use_roster(
+            [
+                agent("list_agents", "11111111-0000-0000-0000-000000000000"),
+                agent("ask_agent", "22222222-0000-0000-0000-000000000000"),
+            ]
+        )
+        tools = self.tools()
+
+        self.assertIn("list_agents", tools)
+        self.assertIn("ask_agent", tools)
+        self.assertEqual(tools["ask_agent"].inputSchema["required"], ["agent", "message"])
+        # Both agents get the id suffix rather than one of them stealing the
+        # generic tool's name.
+        self.assertEqual(set(tools), {"list_agents", "ask_agent", "list_agents_11111111", "ask_agent_22222222"})
+
+    def test_two_agents_with_the_same_name_are_both_disambiguated(self):
+        self.use_roster(
+            [
+                agent("goose", "11111111-0000-0000-0000-000000000000"),
+                agent("goose", "22222222-0000-0000-0000-000000000000"),
+            ]
+        )
+        names = set(self.tools()) - server.GENERIC_TOOL_NAMES
+        # Neither is plain `goose`: the mapping must not depend on which row
+        # the registry listed first.
+        self.assertEqual(names, {"goose_11111111", "goose_22222222"})
+
+    def test_a_per_agent_tool_sends_to_its_bound_agent_id(self):
+        self.use_roster([AGENT, agent("tiny-goose", "ffffffff-0000-0000-0000-000000000000")])
+        self.tools()
+
+        sent = []
+
+        async def fake_send(agent_id, message, context_id=None):
+            sent.append({"agent_id": agent_id, "message": message, "context_id": context_id})
+            return "alpha"
+
+        with mock.patch.object(server, "send", fake_send):
+            reply = asyncio.run(server.mcp.call_tool("tiny-goose", {"message": "say alpha"}))
+
+        self.assertEqual(reply[0].text, "alpha")
+        self.assertEqual(len(sent), 1)
+        # The bound id, not the name the caller typed and not another agent's.
+        self.assertEqual(sent[0]["agent_id"], "ffffffff-0000-0000-0000-000000000000")
+        self.assertEqual(sent[0]["message"], "say alpha")
+
+    def test_a_per_agent_tool_is_called_without_listing_first(self):
+        # A client may skip tools/list (mcphub does not, but the protocol
+        # permits it): the call still refreshes the roster and binds the id.
+        self.use_roster([AGENT])
+        sent = []
+
+        async def fake_send(agent_id, message, context_id=None):
+            sent.append(agent_id)
+            return "alpha"
+
+        with mock.patch.object(server, "send", fake_send):
+            asyncio.run(server.mcp.call_tool("nas-goose", {"message": "hi"}))
+
+        self.assertEqual(sent, [AGENT["agent_id"]])
+
+    def test_the_per_agent_description_names_its_agent_and_message(self):
+        self.use_roster([AGENT])
+        tool = self.tools()["nas-goose"]
+        self.assertIn("nas-goose", tool.description)
+        self.assertIn("message", tool.description.lower())
+        self.assertEqual(tool.inputSchema["required"], ["message"])
+        self.assertEqual(set(tool.inputSchema["properties"]), {"message"})
+
+    def test_the_generic_tools_still_delegate_through_the_same_path(self):
+        # The generic pair is not shadowed: ask_agent still resolves by name.
+        self.use_roster([AGENT])
+        self.tools()
+        sent = []
+
+        async def fake_send(agent_id, message, context_id=None):
+            sent.append(agent_id)
+            return "alpha"
+
+        with mock.patch.object(server, "send", fake_send):
+            reply = asyncio.run(
+                server.mcp.call_tool("ask_agent", {"agent": "nas", "message": "hi"})
+            )
+
+        # FastMCP's own tools return `(content, structured)`; the per-agent
+        # override returns content directly. Both are what the low-level
+        # handler accepts, and both carry the answer as the first text block.
+        content = reply[0] if isinstance(reply, tuple) else reply
+        self.assertEqual(content[0].text, "alpha")
+        self.assertEqual(sent, [AGENT["agent_id"]])
+
+
+class RegistryFailure(unittest.TestCase):
+    """An unreachable proxy costs the per-agent tools and nothing else."""
+
+    def setUp(self):
+        server.mcp._agent_tools = {}
+        server.mcp._registry_failure_logged = False
+
+    def test_the_server_still_serves_the_two_generic_tools(self):
+        with mock.patch.object(
+            server, "registry", AsyncMock(side_effect=RuntimeError("no route"))
+        ):
+            tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+
+        self.assertEqual(set(tools), {"list_agents", "ask_agent"})
+
+    def test_the_failure_is_logged_once_not_on_every_listing(self):
+        with mock.patch.object(
+            server, "registry", AsyncMock(side_effect=RuntimeError("no route"))
+        ), self.assertLogs(server.logger, level="WARNING") as logs:
+            asyncio.run(server.mcp.list_tools())
+            asyncio.run(server.mcp.list_tools())
+            asyncio.run(server.mcp.list_tools())
+
+        warnings = [line for line in logs.output if "unreachable" in line]
+        self.assertEqual(len(warnings), 1, logs.output)
+
+    def test_recovery_restores_the_per_agent_tools(self):
+        with mock.patch.object(
+            server, "registry", AsyncMock(side_effect=RuntimeError("no route"))
+        ):
+            asyncio.run(server.mcp.list_tools())
+
+        with mock.patch.object(server, "registry", AsyncMock(return_value=[AGENT])):
+            tools = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+
+        self.assertIn("nas-goose", tools)
 
 
 class ProxyStub(BaseHTTPRequestHandler):
