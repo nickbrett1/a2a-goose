@@ -477,6 +477,8 @@ class ProxyStub(BaseHTTPRequestHandler):
     # Seconds to sit on a POST before answering, so a test can make the
     # server's own deadline the thing that fires.
     delay: float = 0.0
+    # Agent ids LiteLLM has replaced; a POST to one gets its measured 404.
+    gone_ids: set = set()
 
     def log_message(self, *args):  # keep the test output readable
         pass
@@ -509,6 +511,24 @@ class ProxyStub(BaseHTTPRequestHandler):
         )
         if ProxyStub.delay:
             time.sleep(ProxyStub.delay)
+        gone = self.path.rsplit("/", 1)[-1]
+        if gone in ProxyStub.gone_ids:
+            body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request.get("id"),
+                    "error": {
+                        "code": -32000,
+                        "message": f"Agent '{gone}' not found",
+                    },
+                }
+            ).encode()
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         body = json.dumps(COMPLETED_TURN).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -549,6 +569,7 @@ class ThroughTheWire(unittest.TestCase):
         ProxyStub.received.clear()
         ProxyStub.delay = 0.0
         ProxyStub.card = AGENT_CARD
+        ProxyStub.gone_ids = set()
 
     def test_listing_reports_the_roster_it_read(self):
         listing = asyncio.run(server.list_agents())
@@ -625,6 +646,23 @@ class ThroughTheWire(unittest.TestCase):
         self.assertIn("Gave up waiting for nas-goose after 0.05 s", reply)
         self.assertIn("not cancelled", reply)
         self.assertIn("write its result down", reply)
+
+    def test_a_404_agent_not_found_raises_agent_gone(self):
+        ProxyStub.gone_ids = {"11111111-0000-0000-0000-000000000000"}
+        with self.assertRaises(server.AgentGone):
+            asyncio.run(server.send("11111111-0000-0000-0000-000000000000", "hi"))
+
+    def test_ask_agent_follows_a_restarted_agent_to_its_new_id(self):
+        old = dict(AGENT, agent_id="old-id")
+        new = dict(AGENT, agent_id="new-id")
+        ProxyStub.gone_ids = {"old-id"}
+        with mock.patch.object(
+            server, "registry", AsyncMock(side_effect=[[old], [new]])
+        ):
+            reply = asyncio.run(server.ask_agent(agent="nas-goose", message="say alpha"))
+        self.assertEqual(reply, "alpha")
+        paths = [call["path"] for call in ProxyStub.received]
+        self.assertEqual(paths, ["/a2a/old-id", "/a2a/new-id"])
 
     def test_an_unknown_agent_never_reaches_the_proxy(self):
         with self.assertRaises(server.UnknownAgent):
@@ -914,3 +952,69 @@ class StartupWithoutRegistry(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertEqual(names, {"list_agents", "ask_agent"})
+
+
+class StaleAgentId(unittest.TestCase):
+    """A restarted agent gets a new agent_id; cached bindings must follow it."""
+
+    def test_only_the_measured_404_body_reads_as_agent_gone(self):
+        self.assertTrue(
+            server.is_agent_not_found(
+                404,
+                '{"jsonrpc":"2.0","error":{"message":"Agent \'x\' not found"}}',
+            )
+        )
+        self.assertFalse(server.is_agent_not_found(404, "no MCP endpoint"))
+        self.assertFalse(server.is_agent_not_found(500, "Agent 'x' not found"))
+
+    def test_a_per_agent_call_refreshes_reresolves_and_retries_once(self):
+        entry = {"name": "nas-goose", "agent_id": "old-id", "agent_name": "nas-goose"}
+        sent = []
+
+        async def flaky_send(agent_id, message, context_id=None):
+            sent.append(agent_id)
+            if agent_id == "old-id":
+                raise server.AgentGone("old-id")
+            return "alpha"
+
+        new = dict(AGENT, agent_id="new-id")
+        with mock.patch.object(server, "send", flaky_send), mock.patch.object(
+            server, "registry", AsyncMock(return_value=[new])
+        ):
+            reply = asyncio.run(server.call_agent(entry, {"message": "hi"}))
+
+        self.assertEqual(reply[0].text, "alpha")
+        self.assertEqual(sent, ["old-id", "new-id"])
+        # The cache is re-bound in place, so the next call does not 404 again.
+        self.assertEqual(entry["agent_id"], "new-id")
+
+    def test_a_per_agent_call_retries_only_once(self):
+        entry = {"name": "nas-goose", "agent_id": "id-1", "agent_name": "nas-goose"}
+        sent = []
+
+        async def always_gone(agent_id, message, context_id=None):
+            sent.append(agent_id)
+            raise server.AgentGone(agent_id)
+
+        with mock.patch.object(server, "send", always_gone), mock.patch.object(
+            server, "registry", AsyncMock(return_value=[dict(AGENT, agent_id="id-2")])
+        ):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(server.call_agent(entry, {"message": "hi"}))
+
+        self.assertEqual(sent, ["id-1", "id-2"])
+
+    def test_periodic_refresh_updates_bound_entries_in_place(self):
+        entry = {"name": "nas-goose", "agent_id": "old-id", "agent_name": "nas-goose"}
+        new = dict(AGENT, agent_id="new-id")
+        with mock.patch.object(server, "registry", AsyncMock(return_value=[new])):
+            asyncio.run(server.refresh_entries([entry]))
+        self.assertEqual(entry["agent_id"], "new-id")
+
+    def test_periodic_refresh_keeps_bindings_when_the_proxy_is_down(self):
+        entry = {"name": "nas-goose", "agent_id": "old-id", "agent_name": "nas-goose"}
+        with mock.patch.object(
+            server, "registry", AsyncMock(side_effect=RuntimeError("no route"))
+        ):
+            asyncio.run(server.refresh_entries([entry]))
+        self.assertEqual(entry["agent_id"], "old-id")

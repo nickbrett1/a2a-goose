@@ -115,6 +115,13 @@ LITELLM_API_KEY = os.environ.get("LITELLM_API_KEY") or ""
 # description cannot drift from the behaviour.
 TIMEOUT_SECONDS = float(os.environ.get("TIMEOUT_SECONDS") or 900)
 REGISTRY_TIMEOUT_SECONDS = float(os.environ.get("REGISTRY_TIMEOUT_SECONDS") or 15)
+# How often the roster is re-read in the background. An agent that restarts is
+# re-registered by LiteLLM under a new agent_id; the per-agent endpoints are
+# bound once at startup and the per-agent tool cache is only refreshed on
+# tools/list, so without this a restarted agent would keep answering 404 to the
+# old id until the next listing (or the 404 retry below). Short enough that a
+# restart is invisible within a minute.
+REGISTRY_REFRESH_SECONDS = float(os.environ.get("REGISTRY_REFRESH_SECONDS") or 60)
 # The deadline is asked of the agent itself, and an agent that is down must not
 # hold up a listing. Five seconds is a card fetch on a tailnet, not a turn.
 CARD_TIMEOUT_SECONDS = float(os.environ.get("CARD_TIMEOUT_SECONDS") or 5)
@@ -253,6 +260,34 @@ class UnknownAgent(Exception):
     """No agent matched, or more than one did. The message carries the roster."""
 
 
+class AgentGone(Exception):
+    """The proxy answered 404 "Agent not found" for the id we just sent.
+
+    An agent that restarts re-registers under a new agent_id, so a binding
+    cached in this process (a per-agent tool, or an endpoint built at startup)
+    points at a row LiteLLM has replaced. The caller can refresh the registry,
+    resolve the same name to the current id, and retry exactly once.
+    """
+
+    def __init__(self, agent_id: str, detail: str = "") -> None:
+        super().__init__(detail or f"agent {agent_id} not found")
+        self.agent_id = agent_id
+
+
+def is_agent_not_found(status: int, body: str) -> bool:
+    """Whether a proxy response is LiteLLM's "Agent '<id>' not found" 404.
+
+    Measured body: `{"jsonrpc":"2.0","id":"1","error":{"code":-32000,
+    "message":"Agent '<id>' not found"}}`. A bare 404 from some other route
+    (a wrong path, a stopping proxy) is not this, and must not be mistaken for
+    a stale id and retried.
+    """
+    if status != 404:
+        return False
+    text = (body or "").lower()
+    return "agent" in text and "not found" in text
+
+
 def flatten_docstring(fn):
     """Keep the source's indentation out of the model's prompt.
 
@@ -334,6 +369,12 @@ async def send(agent_id: str, message: str, context_id: str | None = None) -> st
     async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
         response = await client.post(url, json=request, headers=headers())
 
+    # A 404 with "Agent ... not found" means the id is stale (the agent
+    # restarted and re-registered under a new one). It is raised as its own
+    # exception so callers can refresh, re-resolve and retry once.
+    if is_agent_not_found(response.status_code, response.text):
+        raise AgentGone(agent_id, response.text[:400])
+
     # LiteLLM relays the agent's own errors through this route, so a non-2xx is
     # usually the agent (an unauthenticated route, a bad method) rather than the
     # proxy. The body says which, and it is worth keeping.
@@ -341,6 +382,11 @@ async def send(agent_id: str, message: str, context_id: str | None = None) -> st
         raise RuntimeError(f"{response.status_code} from {url}: {response.text[:400]}")
 
     return answer(response.json())
+
+
+async def resolve_again(wanted: str) -> dict[str, Any]:
+    """Re-read the live roster and resolve `wanted` against it."""
+    return resolve(await registry(), wanted)
 
 
 def answer(payload: dict[str, Any]) -> str:
@@ -689,9 +735,35 @@ async def call_agent(
     """
     message = str((arguments or {}).get("message") or "")
     try:
-        text = await send(entry["agent_id"], message)
+        try:
+            text = await send(entry["agent_id"], message)
+        except AgentGone:
+            # The bound id is stale: the agent restarted and LiteLLM gave it a
+            # new id. Re-read the roster, resolve the same name, and retry
+            # once. Updating the entry in place is what makes the next call
+            # (and, for an endpoint, the next turn on this route) use the new
+            # id without a container restart.
+            name = entry.get("agent_name") or entry["name"]
+            fresh = await resolve_again(name)
+            new_id = str(fresh.get("agent_id") or "")
+            if not new_id:
+                raise
+            logger.info(
+                "agent %s changed id %s -> %s; retrying once",
+                name,
+                entry["agent_id"],
+                new_id,
+            )
+            entry["agent_id"] = new_id
+            text = await send(new_id, message)
     except httpx.TimeoutException:
         return [TextContent(type="text", text=timeout_reply(entry["agent_name"]))]
+    except AgentGone as exc:
+        raise RuntimeError(
+            f"the agent {entry['agent_name']!r} is not registered on the proxy: {exc}"
+        ) from exc
+    except UnknownAgent as exc:
+        raise RuntimeError(str(exc)) from exc
     if not text.strip():
         text = f"{entry['agent_name']} finished the turn without an answer."
     return [TextContent(type="text", text=text)]
@@ -807,6 +879,36 @@ class EndpointDispatch:
         await send({"type": "http.response.body", "body": body})
 
 
+async def refresh_entries(
+    entries: list[dict[str, str]], base: AgentToolsMCP | None = None
+) -> None:
+    """Re-read the roster and refresh every bound agent id in place.
+
+    The per-agent endpoints are routes fixed at startup, but each holds the
+    same `entry` dict that was passed in, so updating the dict re-binds the
+    id without touching the route. Fail-open: a proxy that is down keeps the
+    current bindings rather than emptying them.
+    """
+    try:
+        agents = await registry()
+    except Exception as exc:  # noqa: BLE001 - keep serving the last good roster
+        logger.warning("periodic registry refresh failed (%s); keeping bindings", exc)
+        return
+    fresh = {entry["name"]: entry for entry in per_agent_tools(agents)}
+    for entry in entries:
+        updated = fresh.get(entry["name"])
+        if updated and updated["agent_id"] != entry["agent_id"]:
+            logger.info(
+                "agent %s re-registered: id %s -> %s",
+                entry["name"],
+                entry["agent_id"],
+                updated["agent_id"],
+            )
+            entry.update(updated)
+    if base is not None:
+        base._agent_tools = {entry["name"]: entry for entry in per_agent_tools(agents)}
+
+
 def build_app(
     entries: list[dict[str, str]], base_mcp: AgentToolsMCP | None = None
 ) -> Starlette:
@@ -819,7 +921,8 @@ def build_app(
     keep using that path for the life of the session. In stateless mode, as
     here, there is no session id to carry and the rule costs nothing.
     """
-    base = (base_mcp or mcp).streamable_http_app()
+    base_holder = base_mcp or mcp
+    base = base_holder.streamable_http_app()
 
     agent_apps: dict[str, Any] = {}
     for entry in entries:
@@ -844,13 +947,30 @@ def build_app(
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        async with AsyncExitStack() as stack:
-            await stack.enter_async_context(base.router.lifespan_context(base))
-            for endpoint_app in agent_apps.values():
-                await stack.enter_async_context(
-                    endpoint_app.router.lifespan_context(endpoint_app)
-                )
-            yield
+        # Periodic registry refresh: keeps the startup-bound per-agent
+        # endpoints and the per-agent tool cache pointing at each agent's
+        # current agent_id, so a restarted agent's new id is picked up even if
+        # nothing lists tools or hits a 404 first.
+        async def periodic_refresh() -> None:
+            while True:
+                await asyncio.sleep(REGISTRY_REFRESH_SECONDS)
+                await refresh_entries(entries, base_holder)
+
+        refresh_task = asyncio.create_task(periodic_refresh())
+        try:
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(base.router.lifespan_context(base))
+                for endpoint_app in agent_apps.values():
+                    await stack.enter_async_context(
+                        endpoint_app.router.lifespan_context(endpoint_app)
+                    )
+                yield
+        finally:
+            refresh_task.cancel()
+            try:
+                await refresh_task
+            except asyncio.CancelledError:
+                pass
 
     app = Starlette(routes=[Mount("/", app=dispatch)], lifespan=lifespan)
     # Named for tests and for anyone reading a crash trace: which routes a
@@ -963,9 +1083,30 @@ async def ask_agent(
     chosen = resolve(agents, agent)  # raises UnknownAgent, which carries the roster
 
     try:
-        text = await send(str(chosen.get("agent_id")), message, context_id)
+        try:
+            text = await send(str(chosen.get("agent_id")), message, context_id)
+        except AgentGone:
+            # The roster was read a moment ago; if the agent restarted in
+            # between, re-resolve the same name and retry once. The context id
+            # is carried so the retry still lands in the same conversation.
+            fresh = await resolve_again(agent)
+            new_id = str(fresh.get("agent_id") or "")
+            if not new_id or new_id == str(chosen.get("agent_id")):
+                raise
+            logger.info(
+                "agent %s changed id %s -> %s; retrying once",
+                name_of(fresh),
+                chosen.get("agent_id"),
+                new_id,
+            )
+            chosen = fresh
+            text = await send(new_id, message, context_id)
     except httpx.TimeoutException:
         return timeout_reply(name_of(chosen))
+    except AgentGone as exc:
+        raise RuntimeError(
+            f"the agent {name_of(chosen)!r} is not registered on the proxy: {exc}"
+        ) from exc
     if not text.strip():
         return f"{name_of(chosen)} finished the turn without an answer."
     return text
